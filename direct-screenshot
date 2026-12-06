@@ -225,7 +225,7 @@ def perform_first_time_setup():
     
     icon_dest_dir = os.path.expanduser("~/.local/share/icons")
     os.makedirs(icon_dest_dir, exist_ok=True)
-    icon_dest_path = os.path.join(icon_dest_dir, "direct-screenshot.png")
+    icon_dest_path = os.path.join(icon_dest_dir, "direct-screenshot-icon.png")
     
     try:
         shutil.copy2(APP_ICON_PATH, icon_dest_path)
