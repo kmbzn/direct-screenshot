@@ -21,6 +21,7 @@
 import os
 import sys
 import json
+import uuid
 import shutil
 import argparse
 import subprocess
@@ -165,6 +166,23 @@ def is_copyq_installed():
 def is_gnome_screenshot_installed():
     return shutil.which("gnome-screenshot") is not None
 
+def is_portal_screenshot_available():
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        proxy = Gio.DBusProxy.new_sync(
+            bus,
+            Gio.DBusProxyFlags.DO_NOT_LOAD_PROPERTIES | Gio.DBusProxyFlags.DO_NOT_CONNECT_SIGNALS,
+            None,
+            'org.freedesktop.portal.Desktop',
+            '/org/freedesktop/portal/desktop',
+            'org.freedesktop.DBus.Peer',
+            None
+        )
+        proxy.call_sync('Ping', None, Gio.DBusCallFlags.NONE, 1000, None)
+        return True
+    except Exception:
+        return False
+
 def is_copyq_running():
     try:
         res = subprocess.run(['pgrep', '-x', 'copyq'], stdout=subprocess.DEVNULL)
@@ -197,38 +215,6 @@ def inject_to_clipboard(file_path):
     except Exception as e:
         print(f"Error copying image to CopyQ: {e}", file=sys.stderr)
         return False
-
-def send_notification(summary, body):
-    try:
-        connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-        proxy = Gio.DBusProxy.new_sync(
-            connection,
-            Gio.DBusProxyFlags.NONE,
-            None,
-            'org.freedesktop.Notifications',
-            '/org/freedesktop/Notifications',
-            'org.freedesktop.Notifications',
-            None
-        )
-        proxy.call_sync(
-            'Notify',
-            GLib.Variant('(susssasa{sv}i)', (
-                t('app_title'),       # app_name
-                0,                    # replaces_id
-                "screenshot",         # app_icon
-                summary,              # summary
-                body,                 # body
-                [],                   # actions
-                {},                   # hints
-                3000                  # expire_timeout
-            )),
-            Gio.DBusCallFlags.NONE,
-            -1,
-            None
-        )
-    except Exception:
-        if shutil.which("notify-send") is not None:
-            subprocess.run(["notify-send", summary, body], stderr=subprocess.DEVNULL)
 
 # ----------------------------------------------------------------------
 # Desktop Entry Setup
@@ -269,12 +255,90 @@ StartupNotify=false
         print(f"Failed to create desktop entry: {e}", file=sys.stderr)
 
 # ----------------------------------------------------------------------
-# Screenshot Engine (gnome-screenshot wrapper)
+# Screenshot Engine (xdg-desktop-portal with gnome-screenshot fallback)
 # ----------------------------------------------------------------------
+
+def capture_screenshot_portal(mode, temp_path):
+    """Capture screenshot using org.freedesktop.portal.Screenshot (GNOME 42+/50 Wayland compatible).
+    Returns (handled, path_or_none):
+      - (True, temp_path) on success
+      - (True, None) if user cancelled
+      - (False, None) if portal is unavailable/errored
+    """
+    bus = None
+    sub_id = None
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        token = f"direct_screenshot_{uuid.uuid4().hex[:12]}"
+        sender = bus.get_unique_name()[1:].replace('.', '_')
+        req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
+
+        loop = GLib.MainLoop()
+        result_holder = {'response': None, 'uri': None}
+
+        def on_response(conn, sender_name, obj_path, iface, sig, params):
+            resp, results = params.unpack()
+            result_holder['response'] = resp
+            if isinstance(results, dict) and 'uri' in results:
+                result_holder['uri'] = results['uri']
+            loop.quit()
+
+        sub_id = bus.signal_subscribe(
+            'org.freedesktop.portal.Desktop',
+            'org.freedesktop.portal.Request',
+            'Response',
+            req_path,
+            None,
+            Gio.DBusSignalFlags.NO_MATCH_RULE,
+            on_response
+        )
+
+        proxy = Gio.DBusProxy.new_sync(
+            bus,
+            Gio.DBusProxyFlags.NONE,
+            None,
+            'org.freedesktop.portal.Desktop',
+            '/org/freedesktop/portal/desktop',
+            'org.freedesktop.portal.Screenshot',
+            None
+        )
+
+        interactive = (mode != "screen")
+        options = {
+            'handle_token': GLib.Variant('s', token),
+            'interactive': GLib.Variant('b', interactive),
+        }
+
+        proxy.call_sync(
+            'Screenshot',
+            GLib.Variant('(sa{sv})', ('', options)),
+            Gio.DBusCallFlags.NONE,
+            -1,
+            None
+        )
+
+        loop.run()
+
+        if result_holder['response'] == 0 and result_holder['uri']:
+            src_path = Gio.File.new_for_uri(result_holder['uri']).get_path()
+            if src_path and os.path.exists(src_path):
+                os.makedirs(os.path.dirname(temp_path), exist_ok=True)
+                shutil.move(src_path, temp_path)
+                return (True, temp_path)
+        return (True, None)
+    except Exception as e:
+        print(f"xdg-desktop-portal screenshot failed: {e}", file=sys.stderr)
+        return (False, None)
+    finally:
+        if bus is not None and sub_id is not None:
+            try:
+                bus.signal_unsubscribe(sub_id)
+            except Exception:
+                pass
 
 def capture_screenshot(mode="area"):
     temp_path = os.path.join(GLib.get_user_cache_dir(), "direct_paste_temp.png")
-    
+
     # Pre-clean stale temp screenshot file to ensure a new capture is verified
     if os.path.exists(temp_path):
         try:
@@ -282,20 +346,29 @@ def capture_screenshot(mode="area"):
         except Exception:
             pass
 
+    # Primary: xdg-desktop-portal (works on Ubuntu 24.04 & 26.04 / GNOME 50 Wayland)
+    handled, path = capture_screenshot_portal(mode, temp_path)
+    if handled:
+        return path
+
+    # Fallback: legacy gnome-screenshot (X11 or older environments without portal)
+    if not is_gnome_screenshot_installed():
+        return None
+
     cmd = ["gnome-screenshot"]
     if mode == "area":
         cmd.append("-a")
     elif mode == "window":
         cmd.append("-w")
     cmd.extend(["-f", temp_path])
-        
+
     try:
         res_run = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if res_run.returncode == 0 and os.path.exists(temp_path):
             return temp_path
     except Exception as e:
         print(f"gnome-screenshot execution failed: {e}", file=sys.stderr)
-        
+
     return None
 
 def gsettings_key_exists(schema, key):
@@ -758,7 +831,6 @@ class ScreenshotDialog(object):
                 new_list = "[" + ", ".join([f"'{b}'" for b in bindings_list]) + "]"
                 try:
                     subprocess.run(['gsettings', 'set', 'org.gnome.settings-daemon.plugins.media-keys', 'custom-keybindings', new_list], check=True)
-                    send_notification(t('notification_applied_title'), t('notification_applied_body'))
                 except Exception as e:
                     print(f"Failed to save custom keybindings list: {e}", file=sys.stderr)
 
@@ -770,15 +842,10 @@ class ScreenshotDialog(object):
 
 def process_screenshot_result_with_dir(temp_path, copy_clipboard, save_folder, save_dir, custom_dest_path=None):
     if not os.path.exists(temp_path):
-        send_notification(t('error_file_title'), t('error_file_body'))
         return
 
-    copied = False
-    saved = False
-    saved_path = ""
-
     if copy_clipboard:
-        copied = inject_to_clipboard(temp_path)
+        inject_to_clipboard(temp_path)
 
     if save_folder or custom_dest_path:
         if custom_dest_path:
@@ -790,27 +857,8 @@ def process_screenshot_result_with_dir(temp_path, copy_clipboard, save_folder, s
         
         try:
             shutil.copy2(temp_path, dest_path)
-            saved = True
-            saved_path = dest_path
         except Exception as e:
             print(f"Failed to save screenshot file: {e}", file=sys.stderr)
-
-    filename_base = os.path.basename(saved_path) if saved_path else ""
-
-    if copied and saved:
-        send_notification(
-            t('notification_saved_copied_title'),
-            t('notification_saved_copied_body').format(filename=filename_base)
-        )
-    elif copied:
-        send_notification(t('notification_copied_title'), t('notification_copied_body'))
-    elif saved:
-        send_notification(
-            t('notification_saved_title'),
-            t('notification_saved_body').format(filename=filename_base)
-        )
-    else:
-        send_notification(t('notification_complete_title'), t('notification_complete_body'))
 
 # ----------------------------------------------------------------------
 # Main Execution Entry Point
@@ -818,9 +866,9 @@ def process_screenshot_result_with_dir(temp_path, copy_clipboard, save_folder, s
 
 def main():
     # 1. Enforce strict dependency validation in terminal on execution.
-    # If gnome-screenshot or copyq is missing, fail immediately and instruct the user how to install.
+    # Require copyq, and either xdg-desktop-portal or gnome-screenshot.
     missing = []
-    if not is_gnome_screenshot_installed():
+    if not is_portal_screenshot_available() and not is_gnome_screenshot_installed():
         missing.append("gnome-screenshot")
     if not is_copyq_installed():
         missing.append("copyq")
