@@ -1,7 +1,7 @@
 # 🐧 direct-screenshot 🍷
 
 <p align="center">
-  <img src="logo.png" width="256" alt="Main Logo" />
+  <img src="screenshot.png" width="256" alt="Main Logo" />
 </p>
 
 리눅스 Wine 환경 카카오톡에 스크린샷을 바로 붙여넣을 수 있도록 하는 솔루션

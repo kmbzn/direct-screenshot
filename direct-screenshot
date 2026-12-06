@@ -33,6 +33,7 @@ from gi.repository import Gio, GLib
 # Deferred imports for GTK/Gdk to optimize CLI start time
 Gtk = None
 Gdk = None
+APP_ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "screenshot.png")
 
 # ----------------------------------------------------------------------
 # Internationalization (i18n) Configuration
@@ -235,20 +236,15 @@ def send_notification(summary, body):
 
 def perform_first_time_setup():
     script_path = os.path.abspath(sys.argv[0])
-    script_dir = os.path.dirname(script_path)
     
     icon_dest_dir = os.path.expanduser("~/.local/share/icons")
     os.makedirs(icon_dest_dir, exist_ok=True)
-    icon_dest_path = os.path.join(icon_dest_dir, "direct-screenshot-logo.png")
+    icon_dest_path = os.path.join(icon_dest_dir, "direct-screenshot.png")
     
-    logo_src = os.path.join(script_dir, "logo.png")
-    if os.path.exists(logo_src):
-        try:
-            shutil.copy2(logo_src, icon_dest_path)
-            icon_path = icon_dest_path
-        except Exception:
-            icon_path = "screenshot"
-    else:
+    try:
+        shutil.copy2(APP_ICON_PATH, icon_dest_path)
+        icon_path = icon_dest_path
+    except OSError:
         icon_path = "screenshot"
 
     desktop_dir = os.path.expanduser("~/.local/share/applications")
@@ -380,6 +376,10 @@ class ScreenshotDialog(object):
         class _ScreenshotDialogInner(Gtk.Window):
             def __init__(self):
                 super().__init__(title=t('app_title'))
+                try:
+                    self.set_icon_from_file(APP_ICON_PATH)
+                except GLib.Error:
+                    self.set_icon_name("screenshot")
                 self.set_default_size(580, 420)
                 self.set_resizable(False)
                 self.set_position(Gtk.WindowPosition.CENTER)
