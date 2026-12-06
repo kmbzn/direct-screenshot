@@ -21,6 +21,7 @@
 import os
 import sys
 import json
+import time
 import uuid
 import shutil
 import argparse
@@ -29,6 +30,7 @@ from datetime import datetime
 
 import gi
 gi.require_version('Gtk', '3.0')
+gi.require_version('GdkPixbuf', '2.0')
 from gi.repository import Gio, GLib
 
 # Deferred imports for GTK/Gdk to optimize CLI start time
@@ -51,7 +53,6 @@ LANG = get_locale_lang()
 STRINGS = {
     'ko': {
         'app_title': "스크린샷 도구",
-        'close': "닫기",
         'capture': "스크린샷 캡처",
         'quick_capture': "빠른 캡처",
         'grab_screen': "전체 화면 캡처",
@@ -70,23 +71,10 @@ STRINGS = {
         'opt_clipboard': "클립보드에만 복사",
         'opt_save': "파일로만 저장",
         'confirm_text': "Do you want to apply these changes?",
-        'notification_applied_title': "단축키 적용 완료",
-        'notification_applied_body': "키보드 단축키 설정이 업데이트되었습니다.",
-        'notification_saved_copied_title': "스크린샷 저장 및 복사 완료",
-        'notification_saved_copied_body': "{filename} 경로에 저장되고 클립보드에 복사되었습니다.",
-        'notification_copied_title': "스크린샷 복사 완료",
-        'notification_copied_body': "이미지가 클립보드에 복사되었습니다.",
-        'notification_saved_title': "스크린샷 저장 완료",
-        'notification_saved_body': "{filename} 경로에 저장되었습니다.",
-        'notification_complete_title': "스크린샷 완료",
-        'notification_complete_body': "스크린샷이 성공적으로 캡처되었습니다.",
-        'error_file_title': "오류",
-        'error_file_body': "스크린샷 파일을 찾을 수 없습니다.",
         'custom_shortcut_name': "스크린샷 단축키"
     },
     'en': {
         'app_title': "Screenshot Utility",
-        'close': "Close",
         'capture': "Take Screenshot",
         'quick_capture': "Quick Capture",
         'grab_screen': "Grab the entire screen",
@@ -105,18 +93,6 @@ STRINGS = {
         'opt_clipboard': "Copy to Clipboard Only",
         'opt_save': "Save File Only",
         'confirm_text': "Do you want to apply these changes?",
-        'notification_applied_title': "Shortcuts Applied",
-        'notification_applied_body': "Your keyboard shortcuts configuration has been updated.",
-        'notification_saved_copied_title': "Screenshot Saved & Copied",
-        'notification_saved_copied_body': "Saved to {filename} and copied to clipboard.",
-        'notification_copied_title': "Screenshot Copied",
-        'notification_copied_body': "Image copied to clipboard.",
-        'notification_saved_title': "Screenshot Saved",
-        'notification_saved_body': "Saved to {filename}.",
-        'notification_complete_title': "Screenshot Complete",
-        'notification_complete_body': "Screenshot captured successfully.",
-        'error_file_title': "Error",
-        'error_file_body': "Screenshot file was not found.",
         'custom_shortcut_name': "Custom Screenshot Shortcut"
     }
 }
@@ -182,6 +158,15 @@ def is_portal_screenshot_available():
         return True
     except Exception:
         return False
+
+def find_computer_use_linux():
+    path = shutil.which("computer-use-linux")
+    if path:
+        return path
+    local_bin = os.path.expanduser("~/.local/bin/computer-use-linux")
+    if os.path.isfile(local_bin) and os.access(local_bin, os.X_OK):
+        return local_bin
+    return None
 
 def is_copyq_running():
     try:
@@ -254,17 +239,34 @@ StartupNotify=false
     except Exception as e:
         print(f"Failed to create desktop entry: {e}", file=sys.stderr)
 
+    # Ensure xdg-desktop-portal screenshot permission is granted for shortcut launches
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        perm_proxy = Gio.DBusProxy.new_sync(
+            bus,
+            Gio.DBusProxyFlags.DO_NOT_LOAD_PROPERTIES | Gio.DBusProxyFlags.DO_NOT_CONNECT_SIGNALS,
+            None,
+            'org.freedesktop.impl.portal.PermissionStore',
+            '/org/freedesktop/impl/portal/PermissionStore',
+            'org.freedesktop.impl.portal.PermissionStore',
+            None
+        )
+        perm_proxy.call_sync(
+            'SetPermission',
+            GLib.Variant('(sbsas)', ('screenshot', True, 'screenshot', 'direct-screenshot', ['yes'])),
+            Gio.DBusCallFlags.NONE,
+            1000,
+            None
+        )
+    except Exception:
+        pass
+
 # ----------------------------------------------------------------------
-# Screenshot Engine (xdg-desktop-portal with gnome-screenshot fallback)
+# Screenshot Engine (Silent Portal + Instant GTK3 Area Overlay + computer-use-linux)
 # ----------------------------------------------------------------------
 
-def capture_screenshot_portal(mode, temp_path):
-    """Capture screenshot using org.freedesktop.portal.Screenshot (GNOME 42+/50 Wayland compatible).
-    Returns (handled, path_or_none):
-      - (True, temp_path) on success
-      - (True, None) if user cancelled
-      - (False, None) if portal is unavailable/errored
-    """
+def capture_fullscreen_portal(temp_path):
+    """Silently capture the full screen via org.freedesktop.portal.Screenshot (interactive=False)."""
     bus = None
     sub_id = None
     try:
@@ -303,10 +305,9 @@ def capture_screenshot_portal(mode, temp_path):
             None
         )
 
-        interactive = (mode != "screen")
         options = {
             'handle_token': GLib.Variant('s', token),
-            'interactive': GLib.Variant('b', interactive),
+            'interactive': GLib.Variant('b', False),
         }
 
         proxy.call_sync(
@@ -324,17 +325,224 @@ def capture_screenshot_portal(mode, temp_path):
             if src_path and os.path.exists(src_path):
                 os.makedirs(os.path.dirname(temp_path), exist_ok=True)
                 shutil.move(src_path, temp_path)
-                return (True, temp_path)
-        return (True, None)
+                return temp_path
+        return None
     except Exception as e:
         print(f"xdg-desktop-portal screenshot failed: {e}", file=sys.stderr)
-        return (False, None)
+        return None
     finally:
         if bus is not None and sub_id is not None:
             try:
                 bus.signal_unsubscribe(sub_id)
             except Exception:
                 pass
+
+def get_focused_window_bounds():
+    """Query the focused window bounds using computer-use-linux (GNOME Shell extension)."""
+    cli = find_computer_use_linux()
+    if not cli:
+        return None
+    try:
+        res = subprocess.run(
+            [cli, "windows"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3
+        )
+        if res.returncode != 0:
+            return None
+        data = json.loads(res.stdout)
+        for win in data.get("windows", []):
+            if win.get("focused"):
+                b = win.get("bounds")
+                if b and b.get("width", 0) > 0 and b.get("height", 0) > 0:
+                    return (int(b["x"]), int(b["y"]), int(b["width"]), int(b["height"]))
+    except Exception as e:
+        print(f"Failed to query focused window bounds: {e}", file=sys.stderr)
+    return None
+
+def crop_png_in_place(file_path, x, y, w, h):
+    """Crop a PNG file in-place using GdkPixbuf."""
+    from gi.repository import GdkPixbuf
+    pixbuf = GdkPixbuf.Pixbuf.new_from_file(file_path)
+    img_w = pixbuf.get_width()
+    img_h = pixbuf.get_height()
+
+    x = max(0, min(int(round(x)), img_w - 1))
+    y = max(0, min(int(round(y)), img_h - 1))
+    w = max(1, min(int(round(w)), img_w - x))
+    h = max(1, min(int(round(h)), img_h - y))
+
+    cropped = pixbuf.new_subpixbuf(x, y, w, h)
+    cropped.savev(file_path, "png", [], [])
+    return file_path
+
+def select_area_overlay():
+    """Display a transparent fullscreen GTK3 overlay for instant drag-to-capture area selection.
+    Uses XWayland override-redirect popup when possible so active popups (e.g. KakaoTalk profile)
+    never lose focus and close.
+    Returns (x, y, w, h, alloc_w, alloc_h) in logical window coordinates, or None if cancelled.
+    """
+    global Gtk, Gdk
+    import cairo
+    if Gtk is None and os.environ.get("DISPLAY"):
+        os.environ["GDK_BACKEND"] = "x11"
+    from gi.repository import Gtk, Gdk
+
+    loop = GLib.MainLoop()
+    state = {
+        'dragging': False,
+        'start_x': 0.0,
+        'start_y': 0.0,
+        'cur_x': 0.0,
+        'cur_y': 0.0,
+        'selection': None,
+    }
+
+    display = Gdk.Display.get_default()
+    is_x11 = "X11" in type(display).__name__
+    win_type = Gtk.WindowType.POPUP if is_x11 else Gtk.WindowType.TOPLEVEL
+
+    win = Gtk.Window(type=win_type)
+    win.set_decorated(False)
+    win.set_skip_taskbar_hint(True)
+    win.set_skip_pager_hint(True)
+    win.set_keep_above(True)
+    win.set_accept_focus(False)
+    win.set_focus_on_map(False)
+    win.set_app_paintable(True)
+
+    visual = win.get_screen().get_rgba_visual()
+    if visual is not None:
+        win.set_visual(visual)
+
+    css_provider = Gtk.CssProvider()
+    css_provider.load_from_data(b"window.transparent-overlay { background-color: transparent; background-image: none; }")
+    win.get_style_context().add_provider(css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    win.get_style_context().add_class("transparent-overlay")
+
+    monitor = display.get_primary_monitor() or display.get_monitor(0)
+    geom = monitor.get_geometry() if monitor is not None else None
+    if geom is not None:
+        win.set_default_size(geom.width, geom.height)
+        win.resize(geom.width, geom.height)
+        win.move(geom.x, geom.y)
+
+    drawing_area = Gtk.DrawingArea()
+    drawing_area.set_app_paintable(True)
+    drawing_area.add_events(
+        Gdk.EventMask.BUTTON_PRESS_MASK
+        | Gdk.EventMask.BUTTON_RELEASE_MASK
+        | Gdk.EventMask.POINTER_MOTION_MASK
+    )
+    win.add(drawing_area)
+
+    def on_realize(widget):
+        gdk_win = widget.get_window()
+        if gdk_win:
+            cursor = Gdk.Cursor.new_for_display(gdk_win.get_display(), Gdk.CursorType.CROSSHAIR)
+            gdk_win.set_cursor(cursor)
+
+    def on_draw(widget, cr):
+        alloc = widget.get_allocation()
+
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.2 if state['dragging'] else 0.05)
+        cr.rectangle(0, 0, alloc.width, alloc.height)
+        cr.fill()
+
+        if state['dragging']:
+            x1 = min(state['start_x'], state['cur_x'])
+            y1 = min(state['start_y'], state['cur_y'])
+            rw = abs(state['cur_x'] - state['start_x'])
+            rh = abs(state['cur_y'] - state['start_y'])
+
+            if rw > 1 and rh > 1:
+                cr.set_operator(cairo.OPERATOR_SOURCE)
+                cr.set_source_rgba(0.0, 0.0, 0.0, 0.0)
+                cr.rectangle(x1, y1, rw, rh)
+                cr.fill()
+
+                cr.set_operator(cairo.OPERATOR_OVER)
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.9)
+                cr.set_line_width(1.5)
+                cr.rectangle(x1 + 0.5, y1 + 0.5, rw - 1, rh - 1)
+                cr.stroke()
+
+        return False
+
+    def on_button_press(widget, event):
+        if event.button == 1:
+            state['dragging'] = True
+            state['start_x'] = event.x
+            state['start_y'] = event.y
+            state['cur_x'] = event.x
+            state['cur_y'] = event.y
+            drawing_area.queue_draw()
+        elif event.button == 3:
+            state['selection'] = None
+            win.destroy()
+            loop.quit()
+        return True
+
+    def on_motion(widget, event):
+        if state['dragging']:
+            state['cur_x'] = event.x
+            state['cur_y'] = event.y
+            drawing_area.queue_draw()
+        return True
+
+    def on_button_release(widget, event):
+        if event.button == 1 and state['dragging']:
+            state['dragging'] = False
+            alloc = drawing_area.get_allocation()
+            x1 = min(state['start_x'], event.x)
+            y1 = min(state['start_y'], event.y)
+            rw = abs(event.x - state['start_x'])
+            rh = abs(event.y - state['start_y'])
+
+            if rw > 2 and rh > 2 and alloc.width > 0 and alloc.height > 0:
+                if is_x11:
+                    state['selection'] = (x1, y1, rw, rh, float(alloc.width), float(alloc.height))
+                else:
+                    work_x, work_y = 0, 0
+                    if monitor is not None:
+                        wa = monitor.get_workarea()
+                        work_x, work_y = wa.x, wa.y
+                    ref_w = float(geom.width) if geom is not None else float(alloc.width)
+                    ref_h = float(geom.height) if geom is not None else float(alloc.height)
+                    state['selection'] = (x1 + work_x, y1 + work_y, rw, rh, ref_w, ref_h)
+            win.destroy()
+            loop.quit()
+        return True
+
+    def on_key_press(widget, event):
+        if event.keyval == Gdk.KEY_Escape:
+            state['selection'] = None
+            win.destroy()
+            loop.quit()
+            return True
+        return False
+
+    win.connect("realize", on_realize)
+    drawing_area.connect("realize", on_realize)
+    win.connect("key-press-event", on_key_press)
+    win.connect("delete-event", lambda w, e: (loop.quit(), False)[1])
+    drawing_area.connect("draw", on_draw)
+    drawing_area.connect("button-press-event", on_button_press)
+    drawing_area.connect("motion-notify-event", on_motion)
+    drawing_area.connect("button-release-event", on_button_release)
+
+    win.show_all()
+    if not is_x11:
+        win.maximize()
+
+    loop.run()
+    while Gtk.events_pending():
+        Gtk.main_iteration()
+
+    return state['selection']
 
 def capture_screenshot(mode="area"):
     temp_path = os.path.join(GLib.get_user_cache_dir(), "direct_paste_temp.png")
@@ -346,10 +554,47 @@ def capture_screenshot(mode="area"):
         except Exception:
             pass
 
-    # Primary: xdg-desktop-portal (works on Ubuntu 24.04 & 26.04 / GNOME 50 Wayland)
-    handled, path = capture_screenshot_portal(mode, temp_path)
-    if handled:
-        return path
+    if is_portal_screenshot_available():
+        if mode == "area":
+            # Show transparent overlay first (no shutter sound on trigger)
+            sel = select_area_overlay()
+            if sel is None:
+                return None
+            # Brief pause so compositor unmaps the overlay before capturing
+            time.sleep(0.06)
+            full_path = capture_fullscreen_portal(temp_path)
+            if not full_path or not os.path.exists(full_path):
+                return None
+            try:
+                from gi.repository import GdkPixbuf
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file(full_path)
+                x1, y1, rw, rh, alloc_w, alloc_h = sel
+                px_scale_x = pixbuf.get_width() / alloc_w
+                px_scale_y = pixbuf.get_height() / alloc_h
+                return crop_png_in_place(
+                    full_path,
+                    x1 * px_scale_x,
+                    y1 * px_scale_y,
+                    rw * px_scale_x,
+                    rh * px_scale_y,
+                )
+            except Exception as e:
+                print(f"Failed to crop selected area: {e}", file=sys.stderr)
+                return None
+        else:
+            full_path = capture_fullscreen_portal(temp_path)
+            if full_path and os.path.exists(full_path):
+                if mode == "screen":
+                    return full_path
+                elif mode == "window":
+                    bounds = get_focused_window_bounds()
+                    if bounds:
+                        try:
+                            return crop_png_in_place(full_path, *bounds)
+                        except Exception as e:
+                            print(f"Failed to crop active window: {e}", file=sys.stderr)
+                    return full_path
+            return None
 
     # Fallback: legacy gnome-screenshot (X11 or older environments without portal)
     if not is_gnome_screenshot_installed():
