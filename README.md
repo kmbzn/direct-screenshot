@@ -10,27 +10,27 @@
 
 ## Features
 
-- **Wayland & X11 환경 지원:** 리눅스 데스크톱 환경(`Ubuntu 24.04` 등)에서 안정적으로 동작하도록 `gnome-screenshot`에 기반해 즉시 캡처를 수행합니다.
+- **Wayland & X11 환경 지원:** XDG Desktop Portal 또는 `gnome-screenshot`으로 캡처합니다.
   - 단, 백그라운드 클립보드 데이터 주입을 위해 XWayland 호환성이 필요합니다.
-- **Wine 클립보드 호환성:** CopyQ 엔진을 활용하여 단순한 `.PNG` 형식이 아닌 `.BMP` 형식을 포함한 14가지 MIME 타입으로 클립보드 데이터를 동시 주입합니다.
+- **Wine 클립보드 호환성:** 캡처한 PNG를 CopyQ로 전달해 Wine 앱에서 붙여넣을 수 있습니다.
 - **CLI 및 GUI 제공:** CLI 옵션 및 GUI 대화상자를 모두 제공하며, GUI 내에서 손쉽게 단축키 매핑 적용이 가능합니다.
 
 ## Prerequisites
 
-실행을 위해 `gnome-screenshot`과 `copyq`패키지가 시스템에 반드시 설치되어 있어야 합니다.
+빌드에는 Rust 1.89 이상과 GTK3 개발 패키지가 필요합니다. 실행 시 GTK3, CopyQ와 데스크톱 캡처 서비스가 필요합니다. GNOME Wayland에서 활성 창 좌표를 읽을 때는 `computer-use-linux`를 사용합니다.
 
 ```bash
 sudo apt update
-sudo apt install gnome-screenshot copyq python3-gi gir1.2-gtk-3.0 -y
+sudo apt install gnome-screenshot copyq libgtk-3-dev pkg-config
 ```
 
 ## How to Run
 
 ```bash
-git clone https://github.com/kmbzn/direct-screenshot.git
-cd direct-screenshot
-chmod +x direct-screenshot
-./direct-screenshot
+cargo build --release --locked
+install -D target/release/direct-screenshot ~/.local/bin/direct-screenshot
+~/.local/bin/direct-screenshot --install-launcher
+~/.local/bin/direct-screenshot
 ```
 
 <p align="center">
@@ -65,7 +65,7 @@ usage: direct-screenshot [-h] [-i] [-a] [-w] [-s] [--no-clipboard] [--no-save] [
 | **OS** | `Ubuntu 24.04 LTS`
 | **Desktop** | `GNOME 46.0`
 | **Wine** | `Wine 11.0`
-| **Python** | `Python 3.12.3`
+| **Language** | Rust |
 
 ## License
 
