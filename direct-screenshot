@@ -25,7 +25,9 @@ import time
 import uuid
 import shutil
 import argparse
+import fcntl
 import subprocess
+from contextlib import contextmanager
 from datetime import datetime
 
 import gi
@@ -37,6 +39,8 @@ from gi.repository import Gio, GLib
 Gtk = None
 Gdk = None
 APP_ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "screenshot.png")
+COLOR_FILTER_UUID = "colorblind-filters-advanced@amyp.codeberg.org"
+COLOR_FILTER_SCHEMA = "org.gnome.shell.extensions.colorblind-filters-advanced"
 
 # ----------------------------------------------------------------------
 # Internationalization (i18n) Configuration
@@ -210,7 +214,7 @@ def perform_first_time_setup():
     
     icon_dest_dir = os.path.expanduser("~/.local/share/icons")
     os.makedirs(icon_dest_dir, exist_ok=True)
-    icon_dest_path = os.path.join(icon_dest_dir, "direct-screenshot-icon.png")
+    icon_dest_path = os.path.join(icon_dest_dir, "direct-screenshot.png")
     
     try:
         shutil.copy2(APP_ICON_PATH, icon_dest_path)
@@ -269,6 +273,7 @@ def capture_fullscreen_portal(temp_path):
     """Silently capture the full screen via org.freedesktop.portal.Screenshot (interactive=False)."""
     bus = None
     sub_id = None
+    timeout_id = None
     try:
         bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         token = f"direct_screenshot_{uuid.uuid4().hex[:12]}"
@@ -314,10 +319,17 @@ def capture_fullscreen_portal(temp_path):
             'Screenshot',
             GLib.Variant('(sa{sv})', ('', options)),
             Gio.DBusCallFlags.NONE,
-            -1,
+            5000,
             None
         )
 
+        def on_timeout():
+            nonlocal timeout_id
+            timeout_id = None
+            loop.quit()
+            return GLib.SOURCE_REMOVE
+
+        timeout_id = GLib.timeout_add_seconds(5, on_timeout)
         loop.run()
 
         if result_holder['response'] == 0 and result_holder['uri']:
@@ -331,6 +343,8 @@ def capture_fullscreen_portal(temp_path):
         print(f"xdg-desktop-portal screenshot failed: {e}", file=sys.stderr)
         return None
     finally:
+        if timeout_id is not None:
+            GLib.source_remove(timeout_id)
         if bus is not None and sub_id is not None:
             try:
                 bus.signal_unsubscribe(sub_id)
@@ -544,77 +558,92 @@ def select_area_overlay():
 
     return state['selection']
 
-def capture_screenshot(mode="area"):
-    temp_path = os.path.join(GLib.get_user_cache_dir(), "direct_paste_temp.png")
+def color_filter_settings():
+    schema_dir = os.path.join(
+        GLib.get_user_data_dir(), "gnome-shell", "extensions", COLOR_FILTER_UUID, "schemas"
+    )
+    source = Gio.SettingsSchemaSource.get_default()
+    if os.path.isfile(os.path.join(schema_dir, "gschemas.compiled")):
+        source = Gio.SettingsSchemaSource.new_from_directory(schema_dir, source, False)
+    schema = source.lookup(COLOR_FILTER_SCHEMA, True) if source else None
+    return Gio.Settings.new_full(schema, None, None) if schema else None
 
-    # Pre-clean stale temp screenshot file to ensure a new capture is verified
-    if os.path.exists(temp_path):
+
+@contextmanager
+def original_capture_colors():
+    settings = color_filter_settings()
+    if settings is None:
+        yield
+        return
+
+    lock_path = os.path.join(GLib.get_user_runtime_dir(), "direct-screenshot-color-filter.lock")
+    with open(lock_path, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        restore_filter = settings.get_boolean("filter-active")
         try:
-            os.remove(temp_path)
-        except Exception:
-            pass
+            if restore_filter:
+                if not settings.set_boolean("filter-active", False):
+                    raise RuntimeError("Colorblind filter could not be paused")
+                Gio.Settings.sync()
+                # Give GNOME Shell time to detach the effect before reading the stage.
+                time.sleep(0.06)
+            yield
+        finally:
+            if restore_filter:
+                settings.set_boolean("filter-active", True)
+                Gio.Settings.sync()
 
-    if is_portal_screenshot_available():
-        if mode == "area":
-            # Show transparent overlay first (no shutter sound on trigger)
-            sel = select_area_overlay()
-            if sel is None:
-                return None
-            # Brief pause so compositor unmaps the overlay before capturing
-            time.sleep(0.06)
-            full_path = capture_fullscreen_portal(temp_path)
-            if not full_path or not os.path.exists(full_path):
-                return None
-            try:
-                from gi.repository import GdkPixbuf
-                pixbuf = GdkPixbuf.Pixbuf.new_from_file(full_path)
-                x1, y1, rw, rh, alloc_w, alloc_h = sel
-                px_scale_x = pixbuf.get_width() / alloc_w
-                px_scale_y = pixbuf.get_height() / alloc_h
-                return crop_png_in_place(
-                    full_path,
-                    x1 * px_scale_x,
-                    y1 * px_scale_y,
-                    rw * px_scale_x,
-                    rh * px_scale_y,
-                )
-            except Exception as e:
-                print(f"Failed to crop selected area: {e}", file=sys.stderr)
-                return None
-        else:
-            full_path = capture_fullscreen_portal(temp_path)
-            if full_path and os.path.exists(full_path):
-                if mode == "screen":
-                    return full_path
-                elif mode == "window":
-                    bounds = get_focused_window_bounds()
-                    if bounds:
-                        try:
-                            return crop_png_in_place(full_path, *bounds)
-                        except Exception as e:
-                            print(f"Failed to crop active window: {e}", file=sys.stderr)
-                    return full_path
-            return None
 
-    # Fallback: legacy gnome-screenshot (X11 or older environments without portal)
-    if not is_gnome_screenshot_installed():
+def capture_screenshot(mode="area"):
+    use_portal = is_portal_screenshot_available()
+    if not use_portal and not is_gnome_screenshot_installed():
         return None
 
-    cmd = ["gnome-screenshot"]
-    if mode == "area":
-        cmd.append("-a")
-    elif mode == "window":
-        cmd.append("-w")
-    cmd.extend(["-f", temp_path])
+    selection = None
+    if mode == "area" and (use_portal or color_filter_settings() is not None):
+        selection = select_area_overlay()
+        if selection is None:
+            return None
+        # Let the compositor unmap the selection overlay.
+        time.sleep(0.06)
 
+    temp_path = os.path.join(GLib.get_user_cache_dir(), f"direct-screenshot-{uuid.uuid4().hex}.png")
     try:
-        res_run = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if res_run.returncode == 0 and os.path.exists(temp_path):
+        with original_capture_colors():
+            if use_portal:
+                captured = capture_fullscreen_portal(temp_path)
+            else:
+                cmd = ["gnome-screenshot"]
+                if mode == "area" and selection is None:
+                    cmd.append("-a")
+                elif mode == "window":
+                    cmd.append("-w")
+                cmd.extend(["-f", temp_path])
+                result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                captured = temp_path if result.returncode == 0 else None
+
+        if captured and os.path.isfile(temp_path):
+            if selection is not None:
+                from gi.repository import GdkPixbuf
+                pixbuf = GdkPixbuf.Pixbuf.new_from_file(temp_path)
+                x, y, width, height, alloc_width, alloc_height = selection
+                scale_x = pixbuf.get_width() / alloc_width
+                scale_y = pixbuf.get_height() / alloc_height
+                return crop_png_in_place(
+                    temp_path, x * scale_x, y * scale_y, width * scale_x, height * scale_y
+                )
+            if use_portal and mode == "window":
+                bounds = get_focused_window_bounds()
+                if bounds:
+                    return crop_png_in_place(temp_path, *bounds)
             return temp_path
     except Exception as e:
-        print(f"gnome-screenshot execution failed: {e}", file=sys.stderr)
+        print(f"Screenshot capture failed: {e}", file=sys.stderr)
 
+    if os.path.isfile(temp_path):
+        os.remove(temp_path)
     return None
+
 
 def gsettings_key_exists(schema, key):
     res = subprocess.run(['gsettings', 'range', schema, key], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -987,7 +1016,10 @@ class ScreenshotDialog(object):
                     self.show_all()
                     return False
 
-                process_screenshot_result_with_dir(temp_path, copy_clipboard, save_folder, save_dir)
+                try:
+                    process_screenshot_result_with_dir(temp_path, copy_clipboard, save_folder, save_dir)
+                finally:
+                    os.remove(temp_path)
                 Gtk.main_quit()
                 return False
 
