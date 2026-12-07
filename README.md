@@ -1,23 +1,40 @@
-# 🐧 direct-screenshot 🍷
+# 🐧 direct-screenshot 📸
 
 <p align="center">
   <img src="screenshot.png" width="256" alt="Main Logo" />
 </p>
 
-리눅스 Wine 환경 카카오톡에 스크린샷을 바로 붙여넣을 수 있도록 하는 솔루션
+리눅스 환경에서 간편하게 스크린샷을 찍을 수 있도록 합니다.
 
-*A universal solution for pasting screenshots into Wine applications on Linux.*
+*Enables to easily take screenshots in a Linux environment.*
+
+## 사용 방법 3줄 요약
+
+1. `PrtSrc` 키를 누릅니다.
+2. 마우스로 캡쳐 영역을 드래그합니다.
+3. 붙여넣고 싶은 곳에 `Ctrl+V`로 붙여넣습니다.
 
 ## Features
 
-- **Wayland & X11 환경 지원:** XDG Desktop Portal 또는 `gnome-screenshot`으로 캡처합니다.
-  - 단, 백그라운드 클립보드 데이터 주입을 위해 XWayland 호환성이 필요합니다.
-- **Wine 클립보드 호환성:** 캡처한 PNG를 CopyQ로 전달해 Wine 앱에서 붙여넣을 수 있습니다.
-- **CLI 및 GUI 제공:** CLI 옵션 및 GUI 대화상자를 모두 제공하며, GUI 내에서 손쉽게 단축키 매핑 적용이 가능합니다.
+- Wine 환경의 카카오톡 채팅창에도 스크린샷을 `Ctrl+V`로 바로 붙여넣을 수 있습니다.
+- `Ubuntu 26.04` 이후로 불편해진 기본 스크린샷 앱에 비해 빠른 사용 경험을 제공합니다.
+- 색상 필터를 배제한 원본 화면을 캡쳐합니다.
+- 우분투 네이티브 스타일 GUI를 지원합니다.
+- 다양한 캡쳐 옵션을 단축키에 매핑할 수 있습니다.
+
+## Why This Project?
+
+스크린샷이라는 도구의 본질에만 충실하도록 꼭 필요한 기능만 제대로 구현하여 최소한의 리소스로 빠르게 동작하는 구현을 추구합니다.
+
+Ubuntu 환경에서 클립보드에 복사한 PNG 이미지는 Wine 환경의 카카오톡에 붙여넣지 못하는 이슈가 존재합니다. CopyQ를 사용해 다양한 확장자 형식을 제공하므로 카카오톡 채팅창에도 직접 붙여넣을 수 있도록 하였습니다.
+
+`Ubuntu 26.04`의 기본 스크린샷 앱은 화면 영역 범위를 지정한 후 촬영 버튼 UI를 한 번 더 클릭해야 합니다. 우리 프로그램은 마우스를 떼자마자 바로 클립보드에 복사하며, Wayland와 X11을 모두 지원합니다.
+
+또한 Rust로 작성되어 빠른 실행 속도를 보장합니다.
 
 ## Prerequisites
 
-빌드에는 Rust 1.89 이상과 GTK3 개발 패키지가 필요합니다. 실행 시 GTK3, CopyQ와 데스크톱 캡처 서비스가 필요합니다. GNOME Wayland에서 활성 창 좌표를 읽을 때는 `computer-use-linux`를 사용합니다.
+빌드에는 `Rust 1.89` 이상과 GTK3 개발 패키지가 필요합니다. 실행 시 GTK3, CopyQ와 데스크톱 캡처 서비스가 필요합니다. GNOME Wayland에서 활성 창 좌표를 읽을 때는 `computer-use-linux`를 사용합니다.
 
 ```bash
 sudo apt update
@@ -61,9 +78,8 @@ usage: direct-screenshot [-h] [-i] [-a] [-w] [-s] [--no-clipboard] [--no-save] [
 
 | Component | Version / Specification
 | - | -
-| **Project Version** | `1.0`
-| **OS** | `Ubuntu 24.04 LTS`
-| **Desktop** | `GNOME 46.0`
+| **OS** | `Ubuntu 26.04 LTS`
+| **Desktop** | `GNOME 50`
 | **Wine** | `Wine 11.0`
 | **Language** | Rust |
 
