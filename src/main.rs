@@ -463,32 +463,32 @@ fn select_area() -> Result<Option<(Rect, Rect)>> {
 }
 
 fn copy_image(path: &Path) -> Result<()> {
-    fn copy(path: &Path) -> Result<bool> {
-        Ok(Command::new("copyq")
-            .args(["copy", "image/png", "-"])
-            .stdin(fs::File::open(path)?)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?
-            .success())
-    }
-    if copy(path)? {
-        return Ok(());
-    }
-    Command::new("copyq")
-        .env("QT_QPA_PLATFORM", "xcb")
-        .stdin(Stdio::null())
+    let local_bin = glib::home_dir().join(".local/bin/copy2bmp");
+    let bin = if local_bin.exists() {
+        local_bin
+    } else {
+        PathBuf::from("copy2bmp")
+    };
+    let mut child = Command::new(&bin)
+        .stdin(fs::File::open(path)?)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::inherit())
         .spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // copy2bmp remains alive while it owns the X11 selection. Catch early
+    // startup errors without waiting for the clipboard owner to exit.
+    let deadline = Instant::now() + Duration::from_millis(150);
     while Instant::now() < deadline {
-        if copy(path)? {
-            return Ok(());
+        if let Some(status) = child.try_wait()? {
+            return Err(
+                format!("{} exited before clipboard setup: {status}", bin.display()).into(),
+            );
         }
-        std::thread::sleep(Duration::from_millis(40));
+        std::thread::sleep(Duration::from_millis(10));
     }
-    Err("CopyQ did not accept the screenshot".into())
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 fn capture(mode: Mode, clipboard: bool, save_folder: bool, file: Option<PathBuf>) -> Result<bool> {

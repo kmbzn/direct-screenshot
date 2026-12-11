@@ -1,7 +1,7 @@
 # 🐧 direct-screenshot 📸
 
 <p align="center">
-  <img src="screenshot.png" width="256" alt="Main Logo" />
+  <img src="screenshot.png" width="384" alt="Main Logo" />
 </p>
 
 리눅스 환경에서 간편하게 스크린샷을 찍을 수 있도록 합니다.
@@ -26,7 +26,7 @@
 
 스크린샷이라는 도구의 본질에만 충실하도록 꼭 필요한 기능만 제대로 구현하여 최소한의 리소스로 빠르게 동작하는 구현을 추구합니다.
 
-Ubuntu 환경에서 클립보드에 복사한 PNG 이미지는 Wine 환경의 카카오톡에 붙여넣지 못하는 이슈가 존재합니다. CopyQ를 사용해 다양한 확장자 형식을 제공하므로 카카오톡 채팅창에도 직접 붙여넣을 수 있도록 하였습니다.
+Ubuntu 환경에서 클립보드에 복사한 PNG 이미지는 Wine 환경의 카카오톡에 붙여넣지 못하는 이슈가 존재합니다. [copy2bmp](https://github.com/kmbzn/copy2bmp)가 PNG와 BMP 형식을 제공하여 카카오톡 채팅창에도 직접 붙여넣을 수 있도록 합니다.
 
 `Ubuntu 26.04`의 기본 스크린샷 앱은 화면 영역 범위를 지정한 후 촬영 버튼 UI를 한 번 더 클릭해야 합니다. 우리 프로그램은 마우스를 떼자마자 바로 클립보드에 복사하며, Wayland와 X11을 모두 지원합니다.
 
@@ -34,12 +34,15 @@ Ubuntu 환경에서 클립보드에 복사한 PNG 이미지는 Wine 환경의 �
 
 ## Prerequisites
 
-빌드에는 `Rust 1.89` 이상과 GTK3 개발 패키지가 필요합니다. 실행 시 GTK3, CopyQ와 데스크톱 캡처 서비스가 필요합니다. GNOME Wayland에서 활성 창 좌표를 읽을 때는 `computer-use-linux`를 사용합니다.
+빌드에는 `Rust 1.89` 이상과 GTK3 개발 패키지가 필요합니다. 실행 시 GTK3, copy2bmp와 데스크톱 캡처 서비스가 필요합니다. copy2bmp는 X11 디스플레이가 필요하므로 Wayland에서는 XWayland가 실행되어야 합니다. GNOME Wayland에서 활성 창 좌표를 읽을 때는 `computer-use-linux`를 사용합니다.
 
 ```bash
 sudo apt update
-sudo apt install gnome-screenshot copyq libgtk-3-dev pkg-config
+sudo apt install gnome-screenshot libgtk-3-dev pkg-config
+cargo install --git https://github.com/kmbzn/copy2bmp.git
 ```
+
+`copy2bmp`는 `~/.local/bin/copy2bmp` 또는 `PATH`에서 찾습니다. Cargo 기본 설치 경로인 `~/.cargo/bin`을 `PATH`에 포함해 주세요.
 
 ## How to Run
 
