@@ -181,6 +181,26 @@ fn portal_bus() -> Option<gio::DBusConnection> {
     Some(bus)
 }
 
+fn capture_overview(clipboard: bool, save: bool) -> bool {
+    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+        return false;
+    };
+    bus.call_sync(
+        Some("org.gnome.Shell"),
+        "/org/directscreenshot/Overview",
+        "org.directscreenshot.Overview",
+        "StartIfOverview",
+        Some(&(clipboard, save).to_variant()),
+        None,
+        gio::DBusCallFlags::NONE,
+        1000,
+        gio::Cancellable::NONE,
+    )
+    .ok()
+    .and_then(|value| value.get::<(bool,)>())
+    .is_some_and(|(started,)| started)
+}
+
 fn focused_window() -> Result<Rect> {
     let output = Command::new("timeout")
         .args(["3", "computer-use-linux", "windows"])
@@ -491,7 +511,25 @@ fn copy_image(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn capture_lock(path: &Path) -> Result<Option<fs::File>> {
+    let lock = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(lock)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 fn capture(mode: Mode, clipboard: bool, save_folder: bool, file: Option<PathBuf>) -> Result<bool> {
+    let Some(_lock) =
+        capture_lock(&glib::user_runtime_dir().join("direct-screenshot-capture.lock"))?
+    else {
+        return Ok(false);
+    };
     let dir = tempfile::tempdir()?;
     let raw = dir.path().join("screen.png");
     let cropped = dir.path().join("crop.png");
@@ -540,6 +578,16 @@ fn capture(mode: Mode, clipboard: bool, save_folder: bool, file: Option<PathBuf>
     } else {
         &raw
     };
+    save_capture(image, clipboard, save_folder, file)?;
+    Ok(true)
+}
+
+fn save_capture(
+    image: &Path,
+    clipboard: bool,
+    save_folder: bool,
+    file: Option<PathBuf>,
+) -> Result<()> {
     let mut destination = file;
     if destination.is_none() && save_folder {
         let folder = Settings::load().save_dir;
@@ -553,7 +601,7 @@ fn capture(mode: Mode, clipboard: bool, save_folder: bool, file: Option<PathBuf>
     if clipboard {
         copy_image(image)?;
     }
-    Ok(true)
+    Ok(())
 }
 
 const SHORTCUTS: [(&str, &str, &str); 4] = [
@@ -736,6 +784,7 @@ fn gui() -> Result<()> {
     save_row.add(&save);
     save_row.pack_start(&folder, true, true, 0);
     content.add(&save_row);
+    let capture_in_progress = Rc::new(Cell::new(false));
     for (mode, label) in [
         (Mode::Area, ko("Select Area", "영역 지정 캡처")),
         (Mode::Screen, ko("Entire Screen", "전체 화면 캡처")),
@@ -748,8 +797,16 @@ fn gui() -> Result<()> {
         let save = save.clone();
         let copy = copy.clone();
         let save_current = save_current.clone();
+        let capture_in_progress = capture_in_progress.clone();
+        let capture_row = capture_row.clone();
         button.connect_clicked(move |_| {
+            if capture_in_progress.replace(true) {
+                return;
+            }
+            capture_row.set_sensitive(false);
             if let Err(error) = save_current() {
+                capture_in_progress.set(false);
+                capture_row.set_sensitive(true);
                 dialog(
                     &parent,
                     &error.to_string(),
@@ -768,10 +825,16 @@ fn gui() -> Result<()> {
             }
             parent.hide();
             let parent = parent.clone();
+            let capture_in_progress = capture_in_progress.clone();
+            let capture_row = capture_row.clone();
             glib::timeout_add_local_once(Duration::from_millis(120), move || {
                 match child.output() {
                     Ok(output) if output.status.success() => gtk::main_quit(),
-                    Ok(output) if output.status.code() == Some(GUI_CANCELLED) => parent.show(),
+                    Ok(output) if output.status.code() == Some(GUI_CANCELLED) => {
+                        capture_in_progress.set(false);
+                        capture_row.set_sensitive(true);
+                        parent.show();
+                    }
                     result => {
                         let error = match result {
                             Ok(output) => {
@@ -779,6 +842,8 @@ fn gui() -> Result<()> {
                             }
                             Err(error) => error.to_string(),
                         };
+                        capture_in_progress.set(false);
+                        capture_row.set_sensitive(true);
                         parent.show();
                         dialog(
                             &parent,
@@ -895,6 +960,7 @@ fn run() -> Result<()> {
     let (mut clipboard, mut save) = (true, true);
     let mut gui_child = false;
     let mut file = None;
+    let mut overview_capture = None;
     while let Some(argument) = args.next() {
         match argument.to_str() {
             Some("-h" | "--help") => {
@@ -908,6 +974,19 @@ fn run() -> Result<()> {
             Some("--no-clipboard") => clipboard = false,
             Some("--no-save") => save = false,
             Some("--gui-child") => gui_child = true,
+            Some("--overview-capture") => {
+                let path = PathBuf::from(args.next().ok_or("Missing screenshot path")?);
+                let mut values = [0i32; 6];
+                for value in &mut values {
+                    *value = args
+                        .next()
+                        .ok_or("Missing capture coordinates")?
+                        .to_str()
+                        .ok_or("Invalid capture coordinates")?
+                        .parse()?;
+                }
+                overview_capture = Some((path, values));
+            }
             Some("-f" | "--file") => {
                 file = Some(PathBuf::from(args.next().ok_or("Missing file path")?))
             }
@@ -916,7 +995,25 @@ fn run() -> Result<()> {
             _ => return Err(format!("Unknown argument: {}", argument.to_string_lossy()).into()),
         }
     }
-    if gui_requested || !(area || screen || window) {
+    if let Some((path, [x, y, width, height, screen_width, screen_height])) = overview_capture {
+        let Some(_lock) =
+            capture_lock(&glib::user_runtime_dir().join("direct-screenshot-capture.lock"))?
+        else {
+            return Ok(());
+        };
+        if width <= 2 || height <= 2 || screen_width <= 0 || screen_height <= 0 {
+            return Err("Invalid capture rectangle".into());
+        }
+        let dir = tempfile::tempdir()?;
+        let cropped = dir.path().join("crop.png");
+        crop(
+            &path,
+            &cropped,
+            (x, y, width, height),
+            Some((0, 0, screen_width, screen_height)),
+        )?;
+        save_capture(&cropped, clipboard, save, None)
+    } else if gui_requested || !(area || screen || window) {
         gui()
     } else {
         let mode = if window {
@@ -926,6 +1023,9 @@ fn run() -> Result<()> {
         } else {
             Mode::Area
         };
+        if mode == Mode::Area && file.is_none() && !gui_child && capture_overview(clipboard, save) {
+            return Ok(());
+        }
         if !capture(mode, clipboard, save, file)? && gui_child {
             std::process::exit(GUI_CANCELLED);
         }
@@ -943,6 +1043,31 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_lock_prevents_overlapping_captures() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("capture.lock");
+        let first = capture_lock(&path)?.unwrap();
+        assert!(capture_lock(&path)?.is_none());
+        drop(first);
+        assert!(capture_lock(&path)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn overview_crop_scales_screen_coordinates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("crop.png");
+        let source = Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, false, 8, 200, 100)
+            .ok_or("Unable to create test image")?;
+        let input = dir.path().join("source.png");
+        source.savev(&input, "png", &[])?;
+        crop(&input, &output, (10, 5, 30, 20), Some((0, 0, 100, 50)))?;
+        let result = Pixbuf::from_file(output)?;
+        assert_eq!((result.width(), result.height()), (60, 40));
+        Ok(())
+    }
 
     #[test]
     fn shortcut_settings_round_trip() -> Result<()> {

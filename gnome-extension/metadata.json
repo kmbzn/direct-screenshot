@@ -1,0 +1,6 @@
+{
+  "uuid": "direct-screenshot-overview@local",
+  "name": "Direct Screenshot Overview",
+  "description": "Use the Print Screen shortcut in the GNOME overview",
+  "shell-version": ["50"]
+}
