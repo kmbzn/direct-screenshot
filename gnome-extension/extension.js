@@ -9,6 +9,9 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 const IFACE = `<node><interface name="org.directscreenshot.Overview">
+<method name="Capture"><arg type="s" direction="in" name="destination"/></method>
+<method name="CaptureArea"><arg type="s" direction="in" name="destination"/><arg type="i" direction="in" name="x"/><arg type="i" direction="in" name="y"/><arg type="i" direction="in" name="width"/><arg type="i" direction="in" name="height"/></method>
+<method name="CaptureSelection"><arg type="s" direction="in" name="destination"/><arg type="b" direction="out" name="captured"/></method>
 <method name="StartIfOverview"><arg type="b" direction="in" name="clipboard"/><arg type="b" direction="in" name="save"/><arg type="b" direction="out" name="started"/></method>
 </interface></node>`;
 
@@ -28,6 +31,7 @@ export default class DirectScreenshotOverview extends Extension {
 
     disable() {
         this._enabled = false;
+        this._restoreFilter?.();
         if (this._timer) GLib.source_remove(this._timer);
         this._timer = null;
         for (const action of this._actions)
@@ -35,7 +39,7 @@ export default class DirectScreenshotOverview extends Extension {
         this._actions.clear();
         this._dbus.unexport();
         this._dbus = null;
-        this._cleanup();
+        this._closeSelection();
     }
 
     _allowPrint() {
@@ -55,37 +59,107 @@ export default class DirectScreenshotOverview extends Extension {
     StartIfOverview(clipboard, save) {
         if (!Main.overview.visible)
             return false;
-        if (!this._busy)
-            this._capture(clipboard, save);
+        this._captureOverview(clipboard, save);
         return true;
     }
 
-    async _capture(clipboard, save) {
-        if (this._busy)
-            return;
-        this._busy = true;
+    CaptureAsync([destination], invocation) {
+        return this._reply(invocation, async () => {
+            this._write(destination, await this._unfilteredScreenshot());
+            return null;
+        });
+    }
+
+    CaptureAreaAsync([destination, ...rect], invocation) {
+        return this._reply(invocation, async () => {
+            this._write(destination, await this._unfilteredScreenshot(this._stageRect(...rect)));
+            return null;
+        });
+    }
+
+    CaptureSelectionAsync([destination], invocation) {
+        return this._reply(invocation, async () => {
+            const bytes = await this._captureSelection();
+            if (bytes)
+                this._write(destination, bytes);
+            return new GLib.Variant('(b)', [bytes !== null]);
+        });
+    }
+
+    async _reply(invocation, handler) {
         try {
-            const stream = Gio.MemoryOutputStream.new_resizable();
-            await new Shell.Screenshot().screenshot(false, stream);
-            stream.close(null);
-            if (!this._enabled) {
-                this._busy = false;
-                return;
-            }
-            const path = GLib.build_filenamev([GLib.get_user_runtime_dir(),
-                `direct-screenshot-${GLib.uuid_string_random()}.png`]);
-            GLib.file_set_contents(path, stream.steal_as_bytes().get_data());
-            this._path = path;
-            this._clipboard = clipboard;
-            this._save = save;
-            this._select();
+            invocation.return_value(await handler());
         } catch (error) {
-            console.error(`Direct Screenshot: ${error}`);
-            this._cleanup();
+            invocation.return_dbus_error('org.directscreenshot.Error.Capture', String(error));
         }
     }
 
+    _write(path, bytes) {
+        GLib.file_set_contents(path, bytes.get_data());
+    }
+
+    // Clamp to the stage, which spans all monitors.
+    _stageRect(x, y, width, height) {
+        const [stageWidth, stageHeight] = global.display.get_size();
+        const left = Math.max(x, 0);
+        const top = Math.max(y, 0);
+        const right = Math.min(x + width, stageWidth);
+        const bottom = Math.min(y + height, stageHeight);
+        if (right <= left || bottom <= top)
+            throw new Error('Capture rectangle falls outside the screen');
+        return [left, top, right - left, bottom - top];
+    }
+
+    // Resolves to null when the selection is cancelled or already running.
+    async _captureSelection() {
+        if (this._busy)
+            return null;
+        this._busy = true;
+        try {
+            const rect = await this._select();
+            if (!rect || !this._enabled)
+                return null;
+            return await this._unfilteredScreenshot(this._stageRect(...rect));
+        } finally {
+            this._closeSelection();
+            this._busy = false;
+        }
+    }
+
+    async _unfilteredScreenshot(rect = null) {
+        if (this._capturing)
+            throw new Error('A screenshot is already in progress');
+        this._capturing = true;
+        const stream = Gio.MemoryOutputStream.new_resizable();
+        try {
+            // Work on the actual Shell effect, not asynchronously delivered
+            // GSettings. Screenshot paints the stage with this effect disabled.
+            const filter = Extension.lookupByUUID('colorblind-filters-advanced@amyp.codeberg.org');
+            const effect = filter?.filter_manager?.effect_target?.current_effect;
+            if (effect?.get_enabled()) {
+                effect.set_enabled(false);
+                this._restoreFilter = () => {
+                    effect.set_enabled(true);
+                    this._restoreFilter = null;
+                };
+            }
+            const screenshot = new Shell.Screenshot();
+            if (rect)
+                await screenshot.screenshot_area(...rect, stream);
+            else
+                await screenshot.screenshot(false, stream);
+        } finally {
+            this._restoreFilter?.();
+            this._capturing = false;
+            stream.close(null);
+        }
+        return stream.steal_as_bytes();
+    }
+
     _select() {
+        const selection = new Promise(resolve => {
+            this._resolveSelection = resolve;
+        });
         const [width, height] = global.display.get_size();
         let start = null;
         let end = null;
@@ -116,10 +190,10 @@ export default class DirectScreenshotOverview extends Extension {
         actor.connect('captured-event', (_actor, event) => {
             const type = event.type();
             if (type === Clutter.EventType.KEY_PRESS && event.get_key_symbol() === Clutter.KEY_Escape) {
-                this._cleanup();
+                this._closeSelection();
             } else if (type === Clutter.EventType.BUTTON_PRESS) {
                 if (event.get_button() === 3)
-                    this._cleanup();
+                    this._closeSelection();
                 else if (event.get_button() === 1) {
                     start = event.get_coords();
                     end = start;
@@ -135,31 +209,32 @@ export default class DirectScreenshotOverview extends Extension {
                     Math.round(Math.abs(start[0] - end[0])),
                     Math.round(Math.abs(start[1] - end[1]))];
                 if (rect[2] > 2 && rect[3] > 2)
-                    this._finish(rect, width, height);
+                    this._closeSelection(rect);
                 else
-                    this._cleanup();
+                    this._closeSelection();
             }
             return Clutter.EVENT_STOP;
         });
         this._grab = Main.pushModal(actor, {actionMode: Shell.ActionMode.SYSTEM_MODAL});
-        if (!this._grab) {
-            this._cleanup();
+        if (!this._grab)
             throw new Error('Could not grab input for area selection');
-        }
         actor.grab_key_focus();
         actor.set_cursor_type(Clutter.CursorType.CROSSHAIR);
+        return selection;
     }
 
-    _finish(rect, width, height) {
-        const path = this._path;
-        this._path = null;
-        this._cleanup();
+    async _captureOverview(clipboard, save) {
+        const path = GLib.build_filenamev([GLib.get_user_runtime_dir(),
+            `direct-screenshot-${GLib.uuid_string_random()}.png`]);
         try {
+            const bytes = await this._captureSelection();
+            if (!bytes || !this._enabled)
+                return;
+            this._write(path, bytes);
             const executable = GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'direct-screenshot']);
-            const args = [executable, '--overview-capture', path,
-                ...rect.map(String), String(width), String(height)];
-            if (!this._clipboard) args.push('--no-clipboard');
-            if (!this._save) args.push('--no-save');
+            const args = [executable, '--overview-capture', path];
+            if (!clipboard) args.push('--no-clipboard');
+            if (!save) args.push('--no-save');
             const process = Gio.Subprocess.new(args, Gio.SubprocessFlags.STDERR_PIPE);
             process.communicate_utf8_async(null, null, (proc, result) => {
                 try {
@@ -178,7 +253,8 @@ export default class DirectScreenshotOverview extends Extension {
         }
     }
 
-    _cleanup() {
+    // Remove the overlay first so that it is not part of the screenshot.
+    _closeSelection(rect = null) {
         if (this._grab) {
             Main.popModal(this._grab);
             this._grab = null;
@@ -187,10 +263,7 @@ export default class DirectScreenshotOverview extends Extension {
             this._actor.destroy();
             this._actor = null;
         }
-        if (this._path) {
-            try { GLib.unlink(this._path); } catch (_) {}
-            this._path = null;
-        }
-        this._busy = false;
+        this._resolveSelection?.(rect);
+        this._resolveSelection = null;
     }
 }

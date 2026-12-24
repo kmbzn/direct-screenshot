@@ -17,6 +17,9 @@ type Rect = (i32, i32, i32, i32);
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const SCREENSHOT: &str = "org.freedesktop.portal.Screenshot";
+const SHELL: &str = "org.gnome.Shell";
+const EXTENSION: &str = "org.directscreenshot.Overview";
+const EXTENSION_PATH: &str = "/org/directscreenshot/Overview";
 const FILTER: &str = "org.gnome.shell.extensions.colorblind-filters-advanced";
 const MEDIA: &str = "org.gnome.settings-daemon.plugins.media-keys";
 const CUSTOM: &str = "org.gnome.settings-daemon.plugins.media-keys.custom-keybinding";
@@ -137,9 +140,7 @@ fn portal_capture(bus: &gio::DBusConnection, destination: &Path) -> Result<()> {
             timeout_flag.set(true);
             timeout_loop.quit();
         });
-        if response.borrow().is_none() {
-            event_loop.run();
-        }
+        event_loop.run();
         if !timed_out.get() {
             timeout.remove();
         }
@@ -181,24 +182,76 @@ fn portal_bus() -> Option<gio::DBusConnection> {
     Some(bus)
 }
 
+fn call_extension(
+    bus: &gio::DBusConnection,
+    interface: &str,
+    method: &str,
+    parameters: Option<&glib::Variant>,
+    timeout_ms: i32,
+) -> std::result::Result<glib::Variant, glib::Error> {
+    bus.call_sync(
+        Some(SHELL),
+        EXTENSION_PATH,
+        interface,
+        method,
+        parameters,
+        None,
+        gio::DBusCallFlags::NONE,
+        timeout_ms,
+        gio::Cancellable::NONE,
+    )
+}
+
 fn capture_overview(clipboard: bool, save: bool) -> bool {
     let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
         return false;
     };
-    bus.call_sync(
-        Some("org.gnome.Shell"),
-        "/org/directscreenshot/Overview",
-        "org.directscreenshot.Overview",
-        "StartIfOverview",
-        Some(&(clipboard, save).to_variant()),
-        None,
-        gio::DBusCallFlags::NONE,
-        1000,
-        gio::Cancellable::NONE,
-    )
-    .ok()
-    .and_then(|value| value.get::<(bool,)>())
-    .is_some_and(|(started,)| started)
+    let parameters = (clipboard, save).to_variant();
+    call_extension(&bus, EXTENSION, "StartIfOverview", Some(&parameters), 1000)
+        .ok()
+        .and_then(|value| value.get::<(bool,)>())
+        .is_some_and(|(started,)| started)
+}
+
+/// Session bus, if the running Shell extension can capture directly.
+fn shell_bus() -> Option<gio::DBusConnection> {
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+    let introspectable = "org.freedesktop.DBus.Introspectable";
+    let (xml,) = call_extension(&bus, introspectable, "Introspect", None, 1000)
+        .ok()?
+        .get::<(String,)>()?;
+    gio::DBusNodeInfo::for_xml(&xml)
+        .ok()?
+        .lookup_interface(EXTENSION)?
+        .lookup_method("CaptureSelection")?;
+    Some(bus)
+}
+
+/// Capture the screen, or only `area` in Shell coordinates.
+fn shell_capture(bus: &gio::DBusConnection, destination: &Path, area: Option<Rect>) -> Result<()> {
+    let destination = destination.to_str().ok_or("Invalid screenshot path")?;
+    let (method, parameters) = match area {
+        Some((x, y, w, h)) => ("CaptureArea", (destination, x, y, w, h).to_variant()),
+        None => ("Capture", (destination,).to_variant()),
+    };
+    call_extension(bus, EXTENSION, method, Some(&parameters), 10000)?;
+    Ok(())
+}
+
+/// Let the user select an area on any monitor. Returns false when cancelled.
+fn shell_capture_selection(bus: &gio::DBusConnection, destination: &Path) -> Result<bool> {
+    let destination = destination.to_str().ok_or("Invalid screenshot path")?;
+    let parameters = (destination,).to_variant();
+    // i32::MAX disables the D-Bus timeout: the user decides how long this takes.
+    let reply = call_extension(
+        bus,
+        EXTENSION,
+        "CaptureSelection",
+        Some(&parameters),
+        i32::MAX,
+    )?;
+    let (captured,) = reply.get::<(bool,)>().ok_or("Invalid Shell response")?;
+    Ok(captured)
 }
 
 fn focused_window() -> Result<Rect> {
@@ -421,19 +474,17 @@ fn select_area() -> Result<Option<(Rect, Rect)>> {
     let release_selection = selection.clone();
     let release_loop = event_loop.clone();
     area.connect_button_release_event(move |_, event| {
-        if event.button() == 1 && start.get().is_some() {
-            if let Some((x, y)) = start.get() {
-                let (ex, ey) = event.position();
-                let w = (ex - x).abs().round() as i32;
-                let h = (ey - y).abs().round() as i32;
-                if w > 2 && h > 2 {
-                    release_selection.set(Some((
-                        geometry.x() + x.min(ex).round() as i32,
-                        geometry.y() + y.min(ey).round() as i32,
-                        w,
-                        h,
-                    )));
-                }
+        if let (1, Some((x, y))) = (event.button(), start.get()) {
+            let (ex, ey) = event.position();
+            let w = (ex - x).abs().round() as i32;
+            let h = (ey - y).abs().round() as i32;
+            if w > 2 && h > 2 {
+                release_selection.set(Some((
+                    geometry.x() + x.min(ex).round() as i32,
+                    geometry.y() + y.min(ey).round() as i32,
+                    w,
+                    h,
+                )));
             }
             release_loop.quit();
         }
@@ -492,7 +543,9 @@ fn copy_image(path: &Path) -> Result<()> {
     let mut child = Command::new(&bin)
         .stdin(fs::File::open(path)?)
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        // An inherited pipe would keep our caller waiting for EOF until the
+        // clipboard owner exits.
+        .stderr(Stdio::null())
         .spawn()?;
     // copy2bmp remains alive while it owns the X11 selection. Catch early
     // startup errors without waiting for the clipboard owner to exit.
@@ -505,9 +558,6 @@ fn copy_image(path: &Path) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
     Ok(())
 }
 
@@ -533,28 +583,42 @@ fn capture(mode: Mode, clipboard: bool, save_folder: bool, file: Option<PathBuf>
     let dir = tempfile::tempdir()?;
     let raw = dir.path().join("screen.png");
     let cropped = dir.path().join("crop.png");
-    let bus = portal_bus();
-    let selection = if mode == Mode::Area && bus.is_some() {
-        match select_area()? {
-            Some(selection) => Some(selection),
-            None => return Ok(false),
+    let shell = shell_bus();
+    let portal = if shell.is_none() { portal_bus() } else { None };
+    let mut area = None;
+    if shell.is_some() || portal.is_some() {
+        match mode {
+            // The Shell shows its own selection on all monitors.
+            Mode::Area if shell.is_some() => {}
+            Mode::Area => match select_area()? {
+                Some((rect, reference)) => area = Some((rect, Some(reference))),
+                None => return Ok(false),
+            },
+            Mode::Window => area = focused_window().ok().map(|rect| (rect, None)),
+            Mode::Screen => {}
+        }
+    }
+
+    // Without window bounds, only gnome-screenshot can find the window itself.
+    let direct = mode != Mode::Window || area.is_some();
+    let mut image = &raw;
+    if let Some(bus) = shell.filter(|_| direct) {
+        // The Shell pauses the color filter and encodes only the wanted area.
+        if mode == Mode::Area {
+            if !shell_capture_selection(&bus, &raw)? {
+                return Ok(false);
+            }
+        } else {
+            shell_capture(&bus, &raw, area.map(|(rect, _)| rect))?;
         }
     } else {
-        None
-    };
-
-    let window = if mode == Mode::Window && bus.is_some() {
-        focused_window().ok()
-    } else {
-        None
-    };
-    {
         let _filter = ColorFilter::pause()?;
-        if let Some(bus) = bus
-            .as_ref()
-            .filter(|_| mode != Mode::Window || window.is_some())
-        {
-            portal_capture(bus, &raw)?;
+        if let Some(bus) = portal.filter(|_| direct) {
+            portal_capture(&bus, &raw)?;
+            if let Some((rect, reference)) = area {
+                crop(&raw, &cropped, rect, reference)?;
+                image = &cropped;
+            }
         } else {
             let mut command = Command::new("gnome-screenshot");
             match mode {
@@ -569,15 +633,6 @@ fn capture(mode: Mode, clipboard: bool, save_folder: bool, file: Option<PathBuf>
             checked(command.arg("-f").arg(&raw))?;
         }
     }
-    let image = if let Some((rect, reference)) = selection {
-        crop(&raw, &cropped, rect, Some(reference))?;
-        &cropped
-    } else if let Some(rect) = window {
-        crop(&raw, &cropped, rect, None)?;
-        &cropped
-    } else {
-        &raw
-    };
     save_capture(image, clipboard, save_folder, file)?;
     Ok(true)
 }
@@ -975,17 +1030,8 @@ fn run() -> Result<()> {
             Some("--no-save") => save = false,
             Some("--gui-child") => gui_child = true,
             Some("--overview-capture") => {
-                let path = PathBuf::from(args.next().ok_or("Missing screenshot path")?);
-                let mut values = [0i32; 6];
-                for value in &mut values {
-                    *value = args
-                        .next()
-                        .ok_or("Missing capture coordinates")?
-                        .to_str()
-                        .ok_or("Invalid capture coordinates")?
-                        .parse()?;
-                }
-                overview_capture = Some((path, values));
+                overview_capture =
+                    Some(PathBuf::from(args.next().ok_or("Missing screenshot path")?));
             }
             Some("-f" | "--file") => {
                 file = Some(PathBuf::from(args.next().ok_or("Missing file path")?))
@@ -995,24 +1041,13 @@ fn run() -> Result<()> {
             _ => return Err(format!("Unknown argument: {}", argument.to_string_lossy()).into()),
         }
     }
-    if let Some((path, [x, y, width, height, screen_width, screen_height])) = overview_capture {
+    if let Some(path) = overview_capture {
         let Some(_lock) =
             capture_lock(&glib::user_runtime_dir().join("direct-screenshot-capture.lock"))?
         else {
             return Ok(());
         };
-        if width <= 2 || height <= 2 || screen_width <= 0 || screen_height <= 0 {
-            return Err("Invalid capture rectangle".into());
-        }
-        let dir = tempfile::tempdir()?;
-        let cropped = dir.path().join("crop.png");
-        crop(
-            &path,
-            &cropped,
-            (x, y, width, height),
-            Some((0, 0, screen_width, screen_height)),
-        )?;
-        save_capture(&cropped, clipboard, save, None)
+        save_capture(&path, clipboard, save, None)
     } else if gui_requested || !(area || screen || window) {
         gui()
     } else {
@@ -1056,7 +1091,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_crop_scales_screen_coordinates() -> Result<()> {
+    fn crop_scales_screen_coordinates() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let output = dir.path().join("crop.png");
         let source = Pixbuf::new(gdk_pixbuf::Colorspace::Rgb, false, 8, 200, 100)
