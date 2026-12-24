@@ -56,7 +56,18 @@ export default class DirectScreenshotOverview extends Extension {
         }
     }
 
+    // The Shell starts a launch sequence for every custom shortcut, but
+    // gsd-media-keys does not pass its token on, so the busy cursor would stay
+    // until the sequence times out. Real app launches have a name; skip those.
+    _finishShortcutLaunch() {
+        for (const sequence of Shell.WindowTracker.get_default().get_startup_sequences()) {
+            if (!sequence.get_completed() && !sequence.get_name() && !sequence.get_application_id())
+                sequence.complete();
+        }
+    }
+
     StartIfOverview(clipboard, save) {
+        this._finishShortcutLaunch();
         if (!Main.overview.visible)
             return false;
         this._captureOverview(clipboard, save);
@@ -87,6 +98,7 @@ export default class DirectScreenshotOverview extends Extension {
     }
 
     async _reply(invocation, handler) {
+        this._finishShortcutLaunch();
         try {
             invocation.return_value(await handler());
         } catch (error) {

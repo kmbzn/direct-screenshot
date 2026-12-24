@@ -5,7 +5,7 @@ const {test} = require('node:test');
 
 const image = {get_data: () => 'image'};
 
-function setup(capture, active = true) {
+function setup(capture, active = true, sequences = []) {
     const effect = {
         enabled: active,
         get_enabled() { return this.enabled; },
@@ -22,7 +22,8 @@ function setup(capture, active = true) {
         GLib: {file_set_contents() {}, Variant: class { constructor(_type, values) { this.values = values; } }},
         global: {display: {get_size: () => [1920, 1080]}},
         Gio: {MemoryOutputStream: {new_resizable: () => stream}},
-        Shell: {Screenshot: class { 
+        Shell: {WindowTracker: {get_default: () => ({get_startup_sequences: () => sequences})},
+            Screenshot: class { 
             screenshot() { return capture(effect); }
             screenshot_area(...args) { return capture(effect, args.slice(0, 4)); }
         }},
@@ -101,4 +102,20 @@ test('selection reports capture, cancellation, overlap and failure, then allows 
     await instance.CaptureSelectionAsync(['out'], invocation);
     assert.deepEqual(results.map(r => r.values?.[0] ?? r), [false, true, false, 'Error: no grab']);
     assert.equal(instance._busy, false);
+});
+
+test('a capture request ends only the unnamed launch sequence of the shortcut', () => {
+    const sequence = name => ({
+        completed: false,
+        get_completed() { return this.completed; },
+        get_name: () => name,
+        get_application_id: () => null,
+        complete() { this.completed = true; },
+    });
+    const shortcut = sequence(null);
+    const app = sequence('App');
+    const {instance} = setup(() => Promise.resolve(), false, [shortcut, app]);
+    instance._finishShortcutLaunch();
+    assert.equal(shortcut.completed, true);
+    assert.equal(app.completed, false);
 });
